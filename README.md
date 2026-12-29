@@ -2,7 +2,7 @@
 
 An OpenAI-compatible inference API that runs open models inside hardware-protected virtual machines. The client checks cryptographic proof of what is running *before* it sends a prompt, so users do not have to trust us not to look.
 
-**Status:** Milestone 1 works on a Mac. Attestation is still **simulated**, so it gives no real privacy yet. Milestone 2 moves it to real AMD hardware. Our own engine has finished step E1: its forward pass matches Hugging Face.
+**Status:** Milestone 1 works on a Mac. Attestation is still **simulated**, so it gives no real privacy yet. Milestone 2 moves it to real AMD hardware. Our own engine has finished step E2: it answers chats through the same verified connection as llama.cpp.
 
 ## Try it
 
@@ -19,6 +19,7 @@ Our own engine, which needs Python 3.13 and another 1 GB for its model:
 
 ```sh
 make minillm-deps                              # once
+make minillm                                   # terminal 1, instead of `make engine`
 make next PROMPT="The capital of France is"    # most likely next tokens
 make test-minillm                              # includes the comparison with Hugging Face
 ```
@@ -149,7 +150,7 @@ Billing, dashboard, more models, failover, an external security audit, then comp
 Our own inference engine, built to the same HTTP interface so it can replace llama.cpp at any time.
 
 - **E1 (done):** load a small model's safetensors and write the transformer forward pass in PyTorch. *Done when its logits match the Hugging Face implementation within tolerance.* On Qwen2.5-0.5B the largest difference was 0.0002, on logits that reach 28.
-- **E2:** KV cache, sampling and streaming, served at `/v1/chat/completions`. *Done when the Milestone 1 client works with it unchanged.*
+- **E2 (done):** KV cache, sampling and streaming, served at `/v1/chat/completions`. *Done when the Milestone 1 client works with it unchanged.* Greedy replies match Hugging Face token for token on the five test prompts. On an M2 CPU it writes about 23 tokens per second, using about 2.4 GB of memory.
 - **E3:** continuous batching and KV memory management. *Done when concurrent throughput clearly beats one request at a time.*
 - **E4:** GPU optimisation, quantization, and benchmarks against vLLM.
 

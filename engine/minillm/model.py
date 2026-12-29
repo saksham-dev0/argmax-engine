@@ -1,7 +1,8 @@
 """The Qwen2 transformer forward pass.
 
-Shapes in comments use B = batch, T = tokens, D = model width, H = heads,
-K = key/value heads, W = width of one head.
+Shapes in comments use B = batch, T = tokens in this pass, P = tokens so far
+including this pass, H = heads, K = key/value heads, S = query heads sharing
+each key/value head (H = K * S), W = width of one head.
 """
 
 import json
@@ -83,11 +84,29 @@ class RMSNorm(nn.Module):
         return self.weight * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
 
-def rotary_angles(config, length):
+class Cache:
+    """Keys and values of earlier tokens, so each pass handles only new ones."""
+
+    def __init__(self, config, batch, capacity):
+        shape = (config.num_layers, batch, config.num_kv_heads, capacity, config.head_size)
+        self.capacity = capacity
+        self.length = 0
+        self._keys = torch.empty(shape)
+        self._values = torch.empty(shape)
+
+    def extend(self, layer, k, v):
+        """Store one layer's new keys and values, and return all of them so far."""
+        end = self.length + k.shape[2]
+        self._keys[layer, :, :, self.length : end] = k
+        self._values[layer, :, :, self.length : end] = v
+        return self._keys[layer, :, :, :end], self._values[layer, :, :, :end]
+
+
+def rotary_angles(config, start, end):
     """Cosines and sines, [T, W/2], of the angle for each position and frequency."""
     steps = torch.arange(0, config.head_size, 2, dtype=torch.float32) / config.head_size
     frequencies = 1.0 / config.rope_theta**steps
-    angles = torch.outer(torch.arange(length, dtype=torch.float32), frequencies)
+    angles = torch.outer(torch.arange(start, end, dtype=torch.float32), frequencies)
     return angles.cos(), angles.sin()
 
 
@@ -105,8 +124,9 @@ def rotate(x, rotary):
 class Attention(nn.Module):
     """Grouped-query attention: several query heads share each key/value head."""
 
-    def __init__(self, c):
+    def __init__(self, c, layer):
         super().__init__()
+        self.layer = layer
         self.head_size = c.head_size
         self.sharing = c.num_heads // c.num_kv_heads
         self.q_proj = nn.Linear(c.hidden_size, c.num_heads * c.head_size)
@@ -117,15 +137,20 @@ class Attention(nn.Module):
     def _heads(self, x):
         return x.unflatten(-1, (-1, self.head_size)).transpose(1, 2)  # [B, heads, T, W]
 
-    def forward(self, x, rotary, mask):
+    def forward(self, x, rotary, mask, cache):
         q = rotate(self._heads(self.q_proj(x)), rotary)
         k = rotate(self._heads(self.k_proj(x)), rotary)
         v = self._heads(self.v_proj(x))
-        k = k.repeat_interleave(self.sharing, dim=1)  # K heads -> H heads
-        v = v.repeat_interleave(self.sharing, dim=1)
-        scores = q @ k.transpose(-2, -1) / self.head_size**0.5  # [B, H, T, T]
-        weights = (scores + mask).softmax(dim=-1)
-        return self.o_proj((weights @ v).transpose(1, 2).flatten(2))
+        if cache is not None:
+            k, v = cache.extend(self.layer, k, v)
+        # Line up the S query heads of each key/value head as extra rows. This
+        # avoids copying the keys and values S times on every step.
+        q = q.unflatten(1, (-1, self.sharing))  # [B, K, S, T, W]
+        shape = q.shape
+        scores = q.flatten(2, 3) @ k.transpose(-2, -1) / self.head_size**0.5  # [B, K, S*T, P]
+        weights = (scores.unflatten(2, shape[2:4]) + mask).softmax(dim=-1)
+        out = (weights.flatten(2, 3) @ v).view(shape).flatten(1, 2)  # [B, H, T, W]
+        return self.o_proj(out.transpose(1, 2).flatten(2))
 
 
 class MLP(nn.Module):
@@ -143,15 +168,15 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, layer):
         super().__init__()
         self.input_layernorm = RMSNorm(c.hidden_size, c.norm_eps)
-        self.self_attn = Attention(c)
+        self.self_attn = Attention(c, layer)
         self.post_attention_layernorm = RMSNorm(c.hidden_size, c.norm_eps)
         self.mlp = MLP(c)
 
-    def forward(self, x, rotary, mask):
-        x = x + self.self_attn(self.input_layernorm(x), rotary, mask)
+    def forward(self, x, rotary, mask, cache):
+        x = x + self.self_attn(self.input_layernorm(x), rotary, mask, cache)
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
@@ -163,23 +188,36 @@ class Transformer(nn.Module):
         self.config = config
         self.model = nn.Module()
         self.model.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.model.layers = nn.ModuleList(Block(config) for _ in range(config.num_layers))
+        self.model.layers = nn.ModuleList(Block(config, i) for i in range(config.num_layers))
         self.model.norm = RMSNorm(config.hidden_size, config.norm_eps)
         if not config.tied_embeddings:
             self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
-    def forward(self, tokens):
-        """Map token ids [B, T] to next-token logits [B, T, vocabulary]."""
-        length = tokens.shape[1]
-        if length > self.config.max_tokens:
-            raise ValueError(f"{length} tokens given, model supports {self.config.max_tokens}")
-        rotary = rotary_angles(self.config, length)
-        # Minus infinity above the diagonal: no token may look at later ones.
-        mask = torch.full((length, length), float("-inf")).triu(1)
+    def new_cache(self, batch, capacity):
+        return Cache(self.config, batch, capacity)
+
+    def forward(self, tokens, cache=None, last_only=False):
+        """Map token ids [B, T] to next-token logits [B, T, vocabulary].
+
+        With a cache, tokens continue whatever the cache already holds. With
+        last_only, logits are computed for the final position alone.
+        """
+        start = cache.length if cache is not None else 0
+        end = start + tokens.shape[1]
+        limit = min(self.config.max_tokens, cache.capacity) if cache is not None else self.config.max_tokens
+        if end > limit:
+            raise ValueError(f"{end} tokens given, limit is {limit}")
+        rotary = rotary_angles(self.config, start, end)
+        # Minus infinity where a token would look at a later one.
+        mask = torch.full((end - start, end), float("-inf")).triu(start + 1)
 
         x = self.model.embed_tokens(tokens)
         for layer in self.model.layers:
-            x = layer(x, rotary, mask)
+            x = layer(x, rotary, mask, cache)
+        if cache is not None:
+            cache.length = end
+        if last_only:
+            x = x[:, -1:]
         x = self.model.norm(x)
         if self.config.tied_embeddings:
             return x @ self.model.embed_tokens.weight.T
