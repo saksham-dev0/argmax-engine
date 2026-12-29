@@ -8,7 +8,7 @@ HF_URL    := https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604
 HF_SHA    := fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe
 PY        := engine/.venv/bin/python
 
-.PHONY: build test model engine shim chat minillm-deps hf-model test-minillm next
+.PHONY: build test model engine shim chat minillm-deps hf-model test-minillm next minillm
 
 build:
 	go build -o bin/ ./cmd/...
@@ -53,6 +53,10 @@ $(HF_MODEL)/model.safetensors:
 
 test-minillm:
 	cd engine && .venv/bin/python -m pytest -q
+
+# Terminal 1, instead of `make engine`: serve our own engine on the same port
+minillm: hf-model
+	cd engine && .venv/bin/python -m minillm.server --port 8080
 
 # Show the most likely next tokens for PROMPT
 next: hf-model
