@@ -3,7 +3,12 @@ MODEL_URL := https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main
 MODEL_SHA := 6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e
 PROMPT    ?= Say hello in one short sentence.
 
-.PHONY: build test model engine shim chat
+HF_MODEL  := models/Qwen2.5-0.5B-Instruct
+HF_URL    := https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775
+HF_SHA    := fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe
+PY        := engine/.venv/bin/python
+
+.PHONY: build test model engine shim chat minillm-deps hf-model test-minillm next
 
 build:
 	go build -o bin/ ./cmd/...
@@ -31,3 +36,24 @@ shim: build
 # Terminal 3. The expected measurement is computed from the file, not asked of the server.
 chat: build
 	@./bin/chat -allow-simulated -measurement "$$(shasum -a 384 bin/shim | cut -d' ' -f1)" "$(PROMPT)"
+
+# Our own engine (engine/minillm)
+minillm-deps:
+	python3.13 -m venv engine/.venv
+	$(PY) -m pip install -q -r engine/requirements-dev.txt
+
+hf-model: $(HF_MODEL)/model.safetensors
+
+$(HF_MODEL)/model.safetensors:
+	mkdir -p $(HF_MODEL)
+	curl -fL --retry 3 --output-dir $(HF_MODEL) --remote-name-all $(HF_URL)/config.json $(HF_URL)/tokenizer.json
+	curl -fL --retry 3 -o $@.part $(HF_URL)/model.safetensors
+	echo "$(HF_SHA)  $@.part" | shasum -a 256 -c -
+	mv $@.part $@
+
+test-minillm:
+	cd engine && .venv/bin/python -m pytest -q
+
+# Show the most likely next tokens for PROMPT
+next: hf-model
+	@cd engine && .venv/bin/python -m minillm "$(PROMPT)"

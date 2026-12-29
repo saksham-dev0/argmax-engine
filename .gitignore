@@ -3,3 +3,6 @@
 /bin/
 /.claude/settings.local.json
 .DS_Store
+/engine/.venv/
+__pycache__/
+.pytest_cache/
