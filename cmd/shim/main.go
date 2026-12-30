@@ -39,12 +39,12 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	upstream := flags.String("upstream", "http://127.0.0.1:8080", "engine address (loopback only)")
 	simulate := flags.Bool("simulate", false, "sign attestation in software, with no protection (development only)")
 	devDir := flags.String("dev-dir", ".dev", "directory for the simulated signing key")
-	printOnly := flags.Bool("print-measurement", false, "print the simulated measurement and exit")
+	printOnly := flags.Bool("print-measurement", false, "print the measurement this machine reports and exit")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 
-	m, err := measureSelf()
+	q, m, err := quoter(ctx, *simulate, *devDir)
 	if err != nil {
 		return err
 	}
@@ -52,14 +52,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		_, err := fmt.Fprintf(stdout, "%x\n", m)
 		return err
 	}
-	if !*simulate {
-		return errors.New("no attestation hardware support yet; use -simulate for local development")
-	}
-	key, err := simulatedKey(*devDir)
-	if err != nil {
-		return err
-	}
-	s, err := enclave.New(attest.NewSimulator(key, m), *upstream)
+	s, err := enclave.New(q, *upstream)
 	if err != nil {
 		return err
 	}
@@ -67,7 +60,9 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	log.Print("WARNING: simulated attestation, no hardware protection")
+	if *simulate {
+		log.Print("WARNING: simulated attestation, no hardware protection")
+	}
 	log.Printf("listening on https://%s, measurement %x", ln.Addr(), m)
 
 	srv := &http.Server{Handler: s.Handler(), TLSConfig: s.TLSConfig(), ReadHeaderTimeout: 10 * time.Second}
@@ -86,6 +81,27 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		return nil
 	}
 	return err
+}
+
+// quoter returns the source of signed reports and the measurement it reports.
+func quoter(ctx context.Context, simulate bool, devDir string) (attest.Quoter, attest.Measurement, error) {
+	if !simulate {
+		snp, err := attest.NewSNP(ctx)
+		if err != nil {
+			return nil, attest.Measurement{}, fmt.Errorf("cannot get an AMD SEV-SNP report: %w "+
+				"(needs root inside a SEV-SNP VM, or -simulate for local development)", err)
+		}
+		return snp, snp.Measurement(), nil
+	}
+	m, err := measureSelf()
+	if err != nil {
+		return nil, m, err
+	}
+	key, err := simulatedKey(devDir)
+	if err != nil {
+		return nil, m, err
+	}
+	return attest.NewSimulator(key, m), m, nil
 }
 
 // measureSelf hashes this program's file. It stands in for the measurement

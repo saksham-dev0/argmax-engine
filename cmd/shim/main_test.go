@@ -16,14 +16,21 @@ import (
 func TestRefusesToStartWithoutHardwareOrFlag(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := run(ctx, []string{"-listen", "127.0.0.1:0"}, &bytes.Buffer{}); err == nil {
-		t.Fatal("started without attestation hardware")
+	for _, args := range [][]string{{"-listen", "127.0.0.1:0"}, {"-print-measurement"}} {
+		var out bytes.Buffer
+		err := run(ctx, args, &out)
+		if err == nil || !strings.Contains(err.Error(), "SEV-SNP") || !strings.Contains(err.Error(), "-simulate") {
+			t.Fatalf("%q: got %v, want an error naming SEV-SNP and -simulate", args, err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("%q printed %q without hardware", args, out.String())
+		}
 	}
 }
 
-func TestPrintsItsMeasurement(t *testing.T) {
+func TestPrintsSimulatedMeasurement(t *testing.T) {
 	var out bytes.Buffer
-	if err := run(context.Background(), []string{"-print-measurement"}, &out); err != nil {
+	if err := run(context.Background(), []string{"-simulate", "-dev-dir", t.TempDir(), "-print-measurement"}, &out); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := attest.ParseMeasurement(strings.TrimSpace(out.String())); err != nil {

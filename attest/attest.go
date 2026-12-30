@@ -10,6 +10,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"time"
+
+	"github.com/google/go-sev-guest/verify/trust"
 )
 
 // NonceSize is the length in bytes of a client nonce.
@@ -43,6 +46,8 @@ var (
 	ErrSimulated   = errors.New("simulated attestation is not allowed")
 	ErrSignature   = errors.New("attestation signature is invalid")
 	ErrMeasurement = errors.New("measurement mismatch")
+	ErrFirmware    = errors.New("host firmware is older than the required minimum")
+	ErrGuestPolicy = errors.New("confidential VM settings are unsafe")
 	ErrBinding     = errors.New("report is not bound to this TLS key and nonce")
 )
 
@@ -54,4 +59,12 @@ type Policy struct {
 	AllowSimulated bool
 	// SimulatedRoot is the key that must have signed a simulated report.
 	SimulatedRoot ed25519.PublicKey
+	// MinFirmware is the lowest accepted SEV-SNP firmware security level. Zero
+	// means the level AMD's bulletins ask for. Setting it lower accepts hosts
+	// with published attacks against them.
+	MinFirmware uint8
+
+	// Tests replace AMD's roots and the clock. Other packages cannot.
+	snpRoots map[string][]*trust.AMDRootCerts
+	now      time.Time
 }

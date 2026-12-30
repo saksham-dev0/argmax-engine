@@ -8,10 +8,14 @@ HF_URL    := https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604
 HF_SHA    := fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe
 PY        := engine/.venv/bin/python
 
-.PHONY: build test model engine shim chat minillm-deps hf-model test-minillm next minillm bench-minillm
+.PHONY: build shim-linux test model engine shim chat minillm-deps hf-model test-minillm next minillm bench-minillm
 
 build:
 	go build -o bin/ ./cmd/...
+
+# The shim for the cloud VM (see deploy/gcp.sh)
+shim-linux:
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/linux-amd64/shim ./cmd/shim
 
 test:
 	go vet ./...

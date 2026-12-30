@@ -2,7 +2,7 @@
 
 An OpenAI-compatible inference API that runs open models inside hardware-protected virtual machines. The client checks cryptographic proof of what is running *before* it sends a prompt, so users do not have to trust us not to look.
 
-**Status:** Milestone 1 works on a Mac. Attestation is still **simulated**, so it gives no real privacy yet. Milestone 2 moves it to real AMD hardware. Our own engine has finished step E3: it serves many chats at once through the same verified connection as llama.cpp.
+**Status:** Milestone 2 is done. The client on a laptop verified a Google Cloud confidential VM up to AMD's root certificate and chatted with our engine inside it. This proves genuine AMD hardware, not yet that our exact code is running (Milestone 3). Running on a Mac still uses **simulated** attestation, which gives no real privacy. Our own engine has finished step E3: it serves many chats at once through the same verified connection as llama.cpp.
 
 ## Try it
 
@@ -23,6 +23,15 @@ make minillm                                   # terminal 1, instead of `make en
 make next PROMPT="The capital of France is"    # most likely next tokens
 make bench-minillm                             # speed with 1 to 16 users (needs `make minillm`)
 make test-minillm                              # includes the comparison with Hugging Face
+```
+
+On real AMD hardware, using two small Google Cloud VMs. You need the `gcloud` tool, logged in, with a project that has billing on:
+
+```sh
+deploy/gcp.sh up       # creates both VMs, about $0.20 per hour together
+deploy/gcp.sh setup    # installs our engine and the shim on both
+deploy/gcp.sh check    # accepts the confidential VM, refuses the ordinary one
+deploy/gcp.sh down     # deletes both VMs; do this when finished
 ```
 
 ## The idea in one minute
@@ -131,6 +140,15 @@ Each milestone ends with a test that passes or fails. We move on when it passes.
 **Done when:** the client on the laptop validates a report up to AMD's root certificate and rejects the same server on an ordinary VM.
 **Limit to know about:** on a public cloud, the provider supplies the VM firmware, so the measurement does not cover our whole software stack. This milestone proves "genuine AMD hardware", not yet "exactly our code".
 
+**Status:** done on 30 December 2026, on `n2d-standard-2` in us-central1-a. The client accepted the confidential VM and got a reply from our engine. It refused the same server on an ordinary VM, a wrong measurement, and a relay that passed on the genuine VM's report under its own TLS key.
+
+How it works:
+- The shim asks the processor for a report and attaches the certificate of the chip that signed it. The client holds AMD's root keys, so it checks the whole chain without contacting AMD.
+- The client refuses a VM that the host may debug or migrate, and a host whose firmware is too old. "Too old" follows AMD's bulletins: level 31 on Milan and 30 on Genoa, which fix a flaw that let a malicious host forge measurements ([AMD-SB-3059](https://www.amd.com/en/resources/product-security/bulletin/amd-sb-3059.html), November 2026).
+- The Google host we got ran level 31, exactly the minimum. Another host may be older; the client then refuses it and names the level it found. `MIN_FIRMWARE=<level> deploy/gcp.sh check` accepts that level for a test. Do not do that with real users' data.
+- Google publishes the measurements of its VM firmware, so `check` compares against Google's list instead of trusting the VM's own word.
+- The client does not check AMD's list of revoked certificates, and firmware levels say nothing about [AMD-SB-3061](https://www.amd.com/en/resources/product-security/bulletin/amd-sb-3061.html), for which AMD listed no level.
+
 ### Milestone 3: prove the code and the weights
 **Build:** minimal read-only image, weights in a dm-verity volume, reproducible builds, measurements published to Sigstore.
 **Done when:** changing one byte of the shim, config or weights makes the client refuse or the VM fail to start.
@@ -164,12 +182,13 @@ Everything runs on the laptop, with no cloud account and no GPU.
 ### Layout
 
 ```text
-attest/          report format, signer interface, verifier, simulated signer
+attest/          report format, verifier, AMD SEV-SNP and simulated signers
 enclave/         the shim that will run inside the CVM
 client/          verifying HTTP transport
 cmd/shim/        shim binary
 cmd/chat/        command-line client
 engine/          our own engine, `minillm` (engine track)
+deploy/          script for the Milestone 2 cloud test
 ```
 
 ### Build order
@@ -200,7 +219,7 @@ The development machine is an Apple M2 with 8 GB of memory. That is enough for M
 | Stage | Machine | Listed price, December 2026 |
 |---|---|---|
 | M1, E1, E2 | This laptop | Free |
-| M2 | Google Cloud N2D with SEV-SNP | Normal VM price plus about $0.003 per vCPU-hour and a per-GB charge |
+| M2 | Google Cloud N2D with SEV-SNP | `n2d-standard-2` is about $0.085/hour in us-central1; SEV-SNP adds about $0.003 per vCPU-hour and a per-GB charge |
 | E3, E4 | Any ordinary rented NVIDIA GPU | Compare when needed |
 | M4 | Azure NCC40ads H100 v5 (SEV-SNP) | $6.98/hour in East US 2; about $1.29/hour on spot (November) |
 | M4 | VoltageGPU H100 VM (TDX) | $7.88/hour, billed per second |

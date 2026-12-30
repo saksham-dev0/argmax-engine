@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -33,6 +34,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	base := fs.String("url", "https://127.0.0.1:8443", "enclave address")
 	model := fs.String("model", "default", "model name sent to the engine")
 	measurement := fs.String("measurement", "", "expected code measurement in hex (required)")
+	minFirmware := fs.Uint("min-firmware", 0, "lowest accepted AMD SNP firmware level (default: the level AMD's bulletins ask for)")
 	simulated := fs.Bool("allow-simulated", false, "accept attestation with no hardware protection (development only)")
 	simRoot := fs.String("sim-root", ".dev/sim-root.pub", "public key that signs simulated attestation")
 	if err := fs.Parse(args); err != nil {
@@ -43,13 +45,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, `usage: chat -measurement <hex> [flags] "prompt"`)
 		return 2
 	}
-	policy, err := buildPolicy(*measurement, *simulated, *simRoot)
+	policy, err := buildPolicy(*measurement, *minFirmware, *simulated, *simRoot)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 2
 	}
 	if *simulated {
 		fmt.Fprintln(stderr, "WARNING  simulated attestation: no hardware protection")
+	}
+	if *minFirmware != 0 {
+		fmt.Fprintf(stderr, "WARNING  host firmware minimum set to %d by hand, not to AMD's published level\n", *minFirmware)
 	}
 
 	c, err := client.New(ctx, *base, policy)
@@ -70,12 +75,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func buildPolicy(measurement string, simulated bool, rootFile string) (attest.Policy, error) {
+func buildPolicy(measurement string, minFirmware uint, simulated bool, rootFile string) (attest.Policy, error) {
 	m, err := attest.ParseMeasurement(measurement)
 	if err != nil {
 		return attest.Policy{}, err
 	}
-	p := attest.Policy{Measurements: []attest.Measurement{m}}
+	if minFirmware > math.MaxUint8 {
+		return attest.Policy{}, fmt.Errorf("firmware level %d is above %d", minFirmware, math.MaxUint8)
+	}
+	p := attest.Policy{Measurements: []attest.Measurement{m}, MinFirmware: uint8(minFirmware)}
 	if !simulated {
 		return p, nil
 	}
