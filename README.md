@@ -2,7 +2,7 @@
 
 An OpenAI-compatible inference API that runs open models inside hardware-protected virtual machines. The client checks cryptographic proof of what is running *before* it sends a prompt, so users do not have to trust us not to look.
 
-**Status:** Milestone 2 is done. The client on a laptop verified a Google Cloud confidential VM up to AMD's root certificate and chatted with our engine inside it. This proves genuine AMD hardware, not yet that our exact code is running (Milestone 3). Running on a Mac still uses **simulated** attestation, which gives no real privacy. Our own engine has finished step E3: it serves many chats at once through the same verified connection as llama.cpp.
+**Status:** Milestone 3 works, except that no release is published to Sigstore yet. The client on a laptop works out from our image files what an Intel TDX confidential VM must report, and sends a prompt only to a VM that reports exactly that. Running on a Mac still uses **simulated** attestation, which gives no real privacy. Our own engine has finished step E3 and is the engine inside the image.
 
 ## Try it
 
@@ -33,6 +33,19 @@ deploy/gcp.sh setup    # installs our engine and the shim on both
 deploy/gcp.sh check    # accepts the confidential VM, refuses the ordinary one
 deploy/gcp.sh down     # deletes both VMs; do this when finished
 ```
+
+Our own image on Intel hardware (Milestone 3), also on Google Cloud:
+
+```sh
+deploy/tdx.sh builder    # creates the VM that builds the image, about $0.22 per hour
+deploy/tdx.sh build      # builds the image, about 10 minutes the first time
+deploy/tdx.sh boot       # starts a confidential VM from it, about $0.22 per hour
+deploy/tdx.sh check      # chats with it, only if it runs exactly that image
+deploy/tdx.sh tamper     # changes single bytes and confirms nothing works
+deploy/tdx.sh down       # deletes everything; do this when finished
+```
+
+`image/build.sh` builds the same image on any x86-64 Linux machine with Docker.
 
 ## The idea in one minute
 
@@ -152,7 +165,30 @@ How it works:
 ### Milestone 3: prove the code and the weights
 **Build:** minimal read-only image, weights in a dm-verity volume, reproducible builds, measurements published to Sigstore.
 **Done when:** changing one byte of the shim, config or weights makes the client refuse or the VM fail to start.
-**Decision here:** bare metal, or a cloud that lets us control what is measured at launch. Settle this before building the image.
+**Decision:** Intel TDX on Google Cloud (`c3-standard-4`). Google's AMD VMs measure only the firmware. TDX also measures the program the firmware starts, and that program is ours.
+
+**Status:** the exit test passed on 30 December 2026, on real TDX machines. Publishing to Sigstore is prepared but not done.
+
+| What we changed | One byte flipped on the finished disk | One byte changed, then rebuilt with new hashes |
+|---|---|---|
+| Nothing (control) | VM serves, client accepts | |
+| Shim | VM never serves | VM serves, client refuses |
+| Config | VM never serves | VM serves, client refuses |
+| Weights | VM never serves | VM serves, client refuses |
+
+"Config" is the model's configuration in the first column and the kernel's settings in the second.
+
+How it works:
+- The disk holds one boot program: a Linux kernel we compile, with every setting built in. Two of those settings are the root hashes of the system and the weights partitions. So the measurement of that one file covers the kernel, the shim, the engine, the configuration and the weights.
+- The kernel checks every block it reads against those hashes and stops the machine if one differs. There is no shell, no login, no loadable driver and no console. If the engine or the shim stops, the VM turns itself off.
+- `cmd/measure` works out the expected measurement from the image files, without running them. The VM's signed quote contained exactly the predicted value.
+- The build uses fixed inputs (`image/sources.lock`, a dated Ubuntu archive) and runs without a network. Two separate machines produced the same 10 GB disk, byte for byte.
+- The client checks the quote up to Intel's root certificate, then asks Intel for its list of patched hardware and revoked certificates. If Intel cannot be reached, the client refuses.
+
+Limits to know about:
+- **The virtual hardware is recorded, not derived.** The firmware measurement is one Google publishes. The value for the machine type (`rtmr0` in `deploy/platforms/`) was read from a genuine VM we started, because it includes tables that Google generates. We trust that first reading. If Google changes either one, the client refuses until we record and review a new file with `deploy/tdx.sh platform`.
+- **Not published yet.** Until a release is in a public log, users must get the expected measurement from us directly. `.github/workflows/release-image.yml` builds twice, compares, and signs into Sigstore. It only runs when started by hand, because public entries can never be deleted. On GitHub's Free, Pro and Team plans it needs a public repository.
+- The host can still turn the VM off or start an older release. The client only accepts the releases it was given.
 
 ### Milestone 4: confidential GPU
 **Build:** vLLM on one confidential H100, with GPU attestation checked at boot.
@@ -182,13 +218,18 @@ Everything runs on the laptop, with no cloud account and no GPU.
 ### Layout
 
 ```text
-attest/          report format, verifier, AMD SEV-SNP and simulated signers
+attest/          report format, verifier, AMD SEV-SNP, Intel TDX and simulated signers
 enclave/         the shim that will run inside the CVM
 client/          verifying HTTP transport
+measure/         works out what a TDX VM will report from the image files
+dhcp/            the small network client inside the image
+image/           kernel options, pinned inputs and the reproducible build
 cmd/shim/        shim binary
 cmd/chat/        command-line client
+cmd/measure/     prints the measurement clients should expect
+cmd/init/        first process of the image: starts the engine and the shim
 engine/          our own engine, `minillm` (engine track)
-deploy/          script for the Milestone 2 cloud test
+deploy/          scripts for the Milestone 2 and 3 cloud tests
 ```
 
 ### Build order
@@ -220,6 +261,7 @@ The development machine is an Apple M2 with 8 GB of memory. That is enough for M
 |---|---|---|
 | M1, E1, E2 | This laptop | Free |
 | M2 | Google Cloud N2D with SEV-SNP | `n2d-standard-2` is about $0.085/hour in us-central1; SEV-SNP adds about $0.003 per vCPU-hour and a per-GB charge |
+| M3 | Google Cloud `c3-standard-4` with TDX | About $0.22/hour in us-central1 |
 | E3, E4 | Any ordinary rented NVIDIA GPU | Compare when needed |
 | M4 | Azure NCC40ads H100 v5 (SEV-SNP) | $6.98/hour in East US 2; about $1.29/hour on spot (November) |
 | M4 | VoltageGPU H100 VM (TDX) | $7.88/hour, billed per second |
@@ -243,7 +285,7 @@ Most of it holds up: use vLLM rather than compete with it, offer an OpenAI-compa
 
 1. Who is the first customer: developers wanting a private API, or companies in regulated fields? This decides the first production model and when compliance work starts.
 2. What is the monthly budget for cloud and GPU time from Milestone 2 onwards?
-3. Bare metal or cloud for Milestone 3?
+3. When do we publish the first release to Sigstore, and does the repository become public for it?
 4. What sets us apart from Tinfoil? Candidates are price, region, specific models, or our own engine.
 5. What are the licences of the Tinfoil repositories? Check each one before copying any code. Reading them to learn is fine.
 

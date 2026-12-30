@@ -6,3 +6,5 @@
 /engine/.venv/
 __pycache__/
 .pytest_cache/
+/image/cache/
+/image/out*/

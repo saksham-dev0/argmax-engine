@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/go-sev-guest/verify/trust"
+	tdxtrust "github.com/google/go-tdx-guest/verify/trust"
 )
 
 // NonceSize is the length in bytes of a client nonce.
@@ -61,10 +62,13 @@ type Policy struct {
 	SimulatedRoot ed25519.PublicKey
 	// MinFirmware is the lowest accepted SEV-SNP firmware security level. Zero
 	// means the level AMD's bulletins ask for. Setting it lower accepts hosts
-	// with published attacks against them.
+	// with published attacks against them. It has no effect on Intel hosts,
+	// which must always have every fix Intel has announced.
 	MinFirmware uint8
 
-	// Tests replace AMD's roots and the clock. Other packages cannot.
+	// Tests replace AMD's roots, Intel's service and the clock. Other packages
+	// cannot.
 	snpRoots map[string][]*trust.AMDRootCerts
+	intel    tdxtrust.HTTPSGetter
 	now      time.Time
 }
