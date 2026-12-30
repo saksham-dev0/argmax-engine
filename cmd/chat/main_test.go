@@ -125,3 +125,23 @@ func TestIncompleteOrFailedReplyIsAnError(t *testing.T) {
 		})
 	}
 }
+
+func TestMinimumFirmwareFlag(t *testing.T) {
+	code, _, errs, _ := try(t, 200, good, "-measurement", "GOOD", "-allow-simulated", "-min-firmware", "0x18")
+	if code != 0 || !strings.Contains(errs, "WARNING  host firmware") || !strings.Contains(errs, "24") {
+		t.Fatalf("code %d, no warning about the changed minimum: %s", code, errs)
+	}
+	if _, _, errs, _ := try(t, 200, good, "-measurement", "GOOD", "-allow-simulated"); strings.Contains(errs, "firmware") {
+		t.Fatalf("warned with the default minimum: %s", errs)
+	}
+	if code, _, _, prompts := try(t, 200, good, "-measurement", "GOOD", "-allow-simulated", "-min-firmware", "256"); code != 2 || prompts != 0 {
+		t.Fatalf("out of range: code %d, prompts %d", code, prompts)
+	}
+}
+
+func TestPolicyCarriesMinimumFirmware(t *testing.T) {
+	p, err := buildPolicy(strings.Repeat("ab", 48), 24, false, "")
+	if err != nil || p.MinFirmware != 24 || p.AllowSimulated {
+		t.Fatalf("got %+v, %v", p, err)
+	}
+}
