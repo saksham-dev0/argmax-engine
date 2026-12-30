@@ -85,11 +85,18 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 
 // quoter returns the source of signed reports and the measurement it reports.
 func quoter(ctx context.Context, simulate bool, devDir string) (attest.Quoter, attest.Measurement, error) {
+	if _, err := os.Stat("/dev/tdx_guest"); err == nil && !simulate {
+		tdx, err := attest.NewTDX(ctx)
+		if err != nil {
+			return nil, attest.Measurement{}, fmt.Errorf("cannot get an Intel TDX quote: %w (needs root)", err)
+		}
+		return tdx, tdx.Measurement(), nil
+	}
 	if !simulate {
 		snp, err := attest.NewSNP(ctx)
 		if err != nil {
 			return nil, attest.Measurement{}, fmt.Errorf("cannot get an AMD SEV-SNP report: %w "+
-				"(needs root inside a SEV-SNP VM, or -simulate for local development)", err)
+				"(needs root inside a SEV-SNP or TDX VM, or -simulate for local development)", err)
 		}
 		return snp, snp.Measurement(), nil
 	}

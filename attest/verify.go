@@ -38,6 +38,8 @@ func (p Policy) Verify(doc Document, key KeyHash, nonce Nonce) error {
 		m, data, err = openSimulated(p.SimulatedRoot, doc.Report)
 	case FormatSNP:
 		m, data, err = p.openSNP(doc.Report)
+	case FormatTDX:
+		m, data, err = p.openTDX(doc.Report)
 	default:
 		return fmt.Errorf("%w: %q", ErrFormat, doc.Format)
 	}
