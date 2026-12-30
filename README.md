@@ -2,7 +2,7 @@
 
 An OpenAI-compatible inference API that runs open models inside hardware-protected virtual machines. The client checks cryptographic proof of what is running *before* it sends a prompt, so users do not have to trust us not to look.
 
-**Status:** Milestone 1 works on a Mac. Attestation is still **simulated**, so it gives no real privacy yet. Milestone 2 moves it to real AMD hardware. Our own engine has finished step E2: it answers chats through the same verified connection as llama.cpp.
+**Status:** Milestone 1 works on a Mac. Attestation is still **simulated**, so it gives no real privacy yet. Milestone 2 moves it to real AMD hardware. Our own engine has finished step E3: it serves many chats at once through the same verified connection as llama.cpp.
 
 ## Try it
 
@@ -21,6 +21,7 @@ Our own engine, which needs Python 3.13 and another 1 GB for its model:
 make minillm-deps                              # once
 make minillm                                   # terminal 1, instead of `make engine`
 make next PROMPT="The capital of France is"    # most likely next tokens
+make bench-minillm                             # speed with 1 to 16 users (needs `make minillm`)
 make test-minillm                              # includes the comparison with Hugging Face
 ```
 
@@ -151,7 +152,7 @@ Our own inference engine, built to the same HTTP interface so it can replace lla
 
 - **E1 (done):** load a small model's safetensors and write the transformer forward pass in PyTorch. *Done when its logits match the Hugging Face implementation within tolerance.* On Qwen2.5-0.5B the largest difference was 0.0002, on logits that reach 28.
 - **E2 (done):** KV cache, sampling and streaming, served at `/v1/chat/completions`. *Done when the Milestone 1 client works with it unchanged.* Greedy replies match Hugging Face token for token on the five test prompts. On an M2 CPU it writes about 23 tokens per second, using about 2.4 GB of memory.
-- **E3:** continuous batching and KV memory management. *Done when concurrent throughput clearly beats one request at a time.*
+- **E3 (done):** continuous batching and KV memory management. *Done when concurrent throughput clearly beats one request at a time.* On an M2 CPU, 16 users together get 103 tokens per second, against 23 for one user at a time. Each of the 16 sees about 6 tokens per second. When cache memory runs out, the newest chats pause and resume later with the same reply.
 - **E4:** GPU optimisation, quantization, and benchmarks against vLLM.
 
 vLLM stays the production engine until ours wins on a workload we care about.

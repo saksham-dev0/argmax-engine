@@ -2,7 +2,7 @@
 
 It listens on loopback only, without encryption or accounts: the attested
 shim in front of it handles access. It never logs prompts or replies.
-Requests are answered one at a time; batching is a later step.
+Each connection has its own thread, and one more thread runs the model for all.
 """
 
 import argparse
@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .chat import ChatTokenizer, TextStream
-from .generate import generate
 from .model import load_model
+from .scheduler import Busy, Scheduler
 
 MAX_BODY = 10_000_000
 
@@ -125,25 +125,37 @@ def parse_request(raw, tokenizer, context):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, port, model, tokenizer, name, context):
-        super().__init__(("127.0.0.1", port), Handler)
+    def __init__(self, port, model, tokenizer, name, context, kv_tokens, **limits):
+        self.scheduler = Scheduler(model, kv_tokens, **limits)
         self.model, self.tokenizer, self.name = model, tokenizer, name
-        self.context = min(context, model.config.max_tokens)
-        self.engine_lock = threading.Lock()
+        self.context = min(context, model.config.max_tokens, self.scheduler.kv_tokens)
+        super().__init__(("127.0.0.1", port), Handler)
+        self._engine = threading.Thread(target=self.scheduler.run, daemon=True)
+        self._engine.start()
 
-    def reply(self, req, usage):
+    def server_close(self):
+        super().server_close()
+        self.scheduler.close()
+        self._engine.join()
+
+    def reply(self, req, seq, result):
         """Yield the reply's text, then fill in usage and the finish reason."""
         stream = TextStream(self.tokenizer.tokenizer)
         count = 0
-        with self.engine_lock:
-            for token in generate(self.model, req.prompt, req.max_new, self.tokenizer.stop_ids,
-                                  req.temperature, req.top_p, req.seed):
+        try:
+            while isinstance(event := seq.events.get(), int):
                 count += 1
-                if text := stream.push(token):
+                if text := stream.push(event):
                     yield text
+        finally:
+            seq.cancel()  # frees its place if the client left early
+        if isinstance(event, Exception):
+            raise event
         if text := stream.finish():
             yield text
-        usage.update(prompt_tokens=len(req.prompt), completion_tokens=count, total_tokens=len(req.prompt) + count)
+        result["finish_reason"] = event
+        result["usage"] = {"prompt_tokens": len(req.prompt), "completion_tokens": count,
+                           "total_tokens": len(req.prompt) + count}
 
     def handle_error(self, request, client_address):
         error = sys.exc_info()[1]
@@ -151,14 +163,10 @@ class Server(ThreadingHTTPServer):
             print(f"request failed: {type(error).__name__}", file=sys.stderr)
 
 
-def finish_reason(req, usage):
-    return "length" if usage["completion_tokens"] == req.max_new else "stop"
-
-
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True  # send each token at once
-    timeout = 30  # a client that stops reading must not hold the engine
+    timeout = 30  # drop clients that stop reading
 
     def log_message(self, *args):
         """Log nothing: the default would record request paths."""
@@ -184,25 +192,29 @@ class Handler(BaseHTTPRequestHandler):
             req = parse_request(self.rfile.read(int(length)), self.server.tokenizer, self.server.context)
         except BadRequest as e:
             return self._error(400, str(e))
+        try:
+            seq = self.server.scheduler.submit(req.prompt, req.max_new, self.server.tokenizer.stop_ids,
+                                               req.temperature, req.top_p, req.seed)
+        except Busy as e:
+            return self._error(503, str(e))
         base = {"id": f"chatcmpl-{uuid.uuid4().hex}", "created": int(time.time()), "model": self.server.name}
-        usage = {}
-        # Closing the generator promptly releases the engine if the client leaves.
-        with closing(self.server.reply(req, usage)) as parts:
+        result = {}
+        with closing(self.server.reply(req, seq, result)) as parts:
             if req.stream:
-                self._stream(req, base, parts, usage)
+                self._stream(req, base, parts, result)
             else:
-                self._whole(req, base, parts, usage)
+                self._whole(req, base, parts, result)
 
-    def _whole(self, req, base, parts, usage):
+    def _whole(self, req, base, parts, result):
         try:
             text = "".join(parts)
         except Exception as e:
             print(f"generation failed: {type(e).__name__}", file=sys.stderr)
             return self._error(500, "generation failed")
-        self._json(200, {**base, "object": "chat.completion", "usage": usage, "choices": [
-            {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish_reason(req, usage)}]})
+        self._json(200, {**base, "object": "chat.completion", "usage": result["usage"], "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": result["finish_reason"]}]})
 
-    def _stream(self, req, base, parts, usage):
+    def _stream(self, req, base, parts, result):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
@@ -223,9 +235,9 @@ class Handler(BaseHTTPRequestHandler):
             print(f"generation failed: {type(e).__name__}", file=sys.stderr)
             self._event({"error": {"message": "generation failed", "type": "server_error"}})
         else:
-            event({}, finish_reason(req, usage))
+            event({}, result["finish_reason"])
             if req.include_usage:
-                self._event({**base, "object": "chat.completion.chunk", "choices": [], "usage": usage})
+                self._event({**base, "object": "chat.completion.chunk", "choices": [], "usage": result["usage"]})
             self._chunk(b"data: [DONE]\n\n")
         self.wfile.write(b"0\r\n\r\n")
 
@@ -250,9 +262,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(status, {"error": {"message": message, "type": kind}})
 
 
-def make_server(model, tokenizer, port, name="minillm", context=4096):
-    """Create a server on 127.0.0.1. Port 0 picks a free port."""
-    return Server(port, model, tokenizer, name, context)
+def make_server(model, tokenizer, port, name="minillm", context=4096, kv_tokens=16384, **limits):
+    """Create a server on 127.0.0.1. Port 0 picks a free port.
+
+    Limits are the scheduler's max_batch and max_waiting.
+    """
+    return Server(port, model, tokenizer, name, context, kv_tokens, **limits)
 
 
 def main(argv=None):
@@ -261,14 +276,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="minillm.server", description="Serve the engine on 127.0.0.1.")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--context", type=int, default=4096, help="most tokens per conversation")
+    parser.add_argument("--kv-tokens", type=int, default=16384, help="cache budget shared by all conversations")
+    parser.add_argument("--max-batch", type=int, default=16, help="most conversations running at once")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="model directory")
     args = parser.parse_args(argv)
-    server = make_server(load_model(args.model), ChatTokenizer(args.model), args.port, context=args.context)
+    server = make_server(load_model(args.model), ChatTokenizer(args.model), args.port,
+                         context=args.context, kv_tokens=args.kv_tokens, max_batch=args.max_batch)
     print(f"minillm listening on http://127.0.0.1:{server.server_address[1]}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

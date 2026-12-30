@@ -13,12 +13,24 @@ CONTEXT = 256
 
 
 @pytest.fixture(scope="module")
-def port(model, model_dir):
-    server = make_server(model, ChatTokenizer(model_dir), port=0, context=CONTEXT)
+def server(model, model_dir):
+    server = make_server(model, ChatTokenizer(model_dir), port=0, context=CONTEXT, max_waiting=8)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield server.server_address[1]
+    yield server
     server.shutdown()
     server.server_close()
+
+
+@pytest.fixture
+def port(server):
+    return server.server_address[1]
+
+
+def wait_until(condition, seconds=10):
+    end = time.time() + seconds
+    while not condition():
+        assert time.time() < end, "timed out"
+        time.sleep(0.01)
 
 
 def call(port, method, path, body=None):
@@ -136,20 +148,53 @@ def test_concurrent_requests_all_succeed(port):
     assert got == [want] * 4
 
 
-def test_disconnecting_frees_the_engine(port):
+STORY = [{"role": "user", "content": "Write a very long story about a dragon."}]
+
+
+def open_stream(port):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
-    story = [{"role": "user", "content": "Write a very long story about a dragon."}]
-    c.request("POST", "/v1/chat/completions", json.dumps({"messages": story, "stream": True, "temperature": 0}))
+    c.request("POST", "/v1/chat/completions", json.dumps({"messages": STORY, "stream": True, "temperature": 0}))
     r = c.getresponse()
     r.read(200)
-    start = time.time()
+    return c, r
+
+
+def test_a_short_request_finishes_during_a_long_one(server, port):
+    c, r = open_stream(port)
+    assert chat(port, max_tokens=1)[0] == 200
+    assert len(server.scheduler.running) == 1  # the story is still going
     r.close()
     c.close()
-    chat(port, max_tokens=1)
-    waited = time.time() - start
-    start = time.time()
-    chat(port, messages=story)
-    assert waited < (time.time() - start) / 2
+
+
+def test_disconnecting_frees_the_engine(server, port):
+    c, r = open_stream(port)
+    assert server.scheduler.running
+    r.close()
+    c.close()
+    steps = server.scheduler.steps
+    wait_until(lambda: not server.scheduler.running)
+    assert server.scheduler.steps - steps < 50  # the full story takes about 200
+
+
+def test_overload_is_reported(server, port, monkeypatch):
+    monkeypatch.setattr(server.scheduler, "max_waiting", 0)
+    status, reply = chat(port)
+    assert status == 503 and reply["error"]["message"]
+
+
+def test_engine_failure_is_reported_and_survived(server, port, monkeypatch, capfd):
+    def broken(batch):
+        raise RuntimeError("SECRET")
+
+    with monkeypatch.context() as m:
+        m.setattr(server.model, "step", broken)
+        status, reply = chat(port)
+        assert status == 500 and "SECRET" not in json.dumps(reply)
+        _, data = call(port, "POST", "/v1/chat/completions", {"messages": ASK, "stream": True})
+        assert b"error" in data and b"[DONE]" not in data
+    assert "SECRET" not in capfd.readouterr().err
+    assert chat(port, max_tokens=1)[0] == 200
 
 
 def test_prompts_are_not_logged(port, capfd):

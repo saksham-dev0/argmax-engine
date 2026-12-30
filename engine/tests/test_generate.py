@@ -2,7 +2,7 @@ import pytest
 import torch
 from test_model import reference
 
-from minillm import generate as gen
+from minillm import scheduler
 from minillm.generate import generate
 from minillm.model import load_model
 from minillm.sampling import sample
@@ -18,21 +18,39 @@ def tiny(tmp_path_factory):
 def test_cached_steps_match_a_full_pass(tiny):
     tokens = torch.randint(0, 97, (2, 30))
     want = tiny(tokens)
-    cache = tiny.new_cache(batch=2, capacity=30)
-    parts = [tiny(tokens[:, a:b], cache) for a, b in ((0, 11), (11, 12), (12, 13), (13, 25), (25, 30))]
-    assert cache.length == 30
+    caches = [tiny.new_cache(30), tiny.new_cache(30)]
+    parts = [tiny(tokens[:, a:b], caches) for a, b in ((0, 11), (11, 12), (12, 13), (13, 25), (25, 30))]
+    assert [c.length for c in caches] == [30, 30]
     assert torch.allclose(torch.cat(parts, 1), want, atol=1e-4 * want.abs().max().item())
 
 
-def test_last_only_returns_the_final_position(tiny):
-    tokens = torch.randint(0, 97, (1, 9))
-    assert torch.allclose(tiny(tokens, last_only=True), tiny(tokens)[:, -1:], atol=1e-4)
+def test_mixed_batch_matches_separate_passes(tiny):
+    """Prompts and single tokens, at different positions, in one pass."""
+    seqs = [torch.randint(0, 97, (n,)).tolist() for n in (20, 7, 13)]
+    done = [19, 0, 5]
+    caches = [tiny.new_cache(20) for _ in seqs]
+    for s, d, c in zip(seqs, done, caches):
+        if d:
+            tiny.step([(s[:d], c)])
+    got = tiny.step([(s[d:], c) for s, d, c in zip(seqs, done, caches)])
+    want = torch.stack([tiny(torch.tensor([s]))[0, -1] for s in seqs])
+    assert torch.allclose(got, want, atol=1e-4 * want.abs().max().item())
+
+
+def test_growing_a_cache_keeps_its_contents(tiny):
+    tokens = torch.randint(0, 97, (20,)).tolist()
+    cache = tiny.new_cache(10)
+    tiny.step([(tokens[:10], cache)])
+    cache.grow(20)
+    got = tiny.step([(tokens[10:], cache)])
+    assert torch.allclose(got[0], tiny(torch.tensor([tokens]))[0, -1], atol=1e-3)
 
 
 def test_cache_overflow_is_an_error(tiny):
-    cache = tiny.new_cache(batch=1, capacity=4)
+    cache = tiny.new_cache(4)
     with pytest.raises(ValueError, match="4"):
-        tiny(torch.zeros(1, 5, dtype=torch.long), cache)
+        tiny.step([([0] * 5, cache)])
+    assert cache.length == 0
 
 
 def uncached(model, prompt, n):
@@ -43,7 +61,7 @@ def uncached(model, prompt, n):
 
 
 def test_generation_matches_recomputing_everything(tiny, monkeypatch):
-    monkeypatch.setattr(gen, "PREFILL_CHUNK", 4)  # prompt spans several chunks
+    monkeypatch.setattr(scheduler, "PREFILL_TOKENS", 4)  # prompt spans several chunks
     prompt = [5, 6, 7, 8, 9, 10, 11, 12, 13]
     assert list(generate(tiny, prompt, 20)) == uncached(tiny, prompt, 20)
 

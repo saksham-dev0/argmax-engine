@@ -8,7 +8,7 @@ HF_URL    := https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604
 HF_SHA    := fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe
 PY        := engine/.venv/bin/python
 
-.PHONY: build test model engine shim chat minillm-deps hf-model test-minillm next minillm
+.PHONY: build test model engine shim chat minillm-deps hf-model test-minillm next minillm bench-minillm
 
 build:
 	go build -o bin/ ./cmd/...
@@ -57,6 +57,10 @@ test-minillm:
 # Terminal 1, instead of `make engine`: serve our own engine on the same port
 minillm: hf-model
 	cd engine && .venv/bin/python -m minillm.server --port 8080
+
+# Measure a running `make minillm` with 1 to 16 simultaneous users
+bench-minillm:
+	python3 engine/bench.py
 
 # Show the most likely next tokens for PROMPT
 next: hf-model
